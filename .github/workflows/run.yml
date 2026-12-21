@@ -1,0 +1,35 @@
+name: run
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: run
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Osamagamal1911/marketplace-telegram-archive-data
+          token: ${{ secrets.DATA_TOKEN }}
+          path: data-repo
+      - id: main
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          TG_TOPICS: ${{ secrets.TG_TOPICS }}
+          RUN_MINUTES: "330"
+        run: python3 main.py
+      - if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.main.outcome }}" != "success" ]; then sleep 600; fi
+          gh workflow run run.yml --repo "${{ github.repository }}"
