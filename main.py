@@ -113,11 +113,11 @@ def once():
     now = datetime.now(timezone.utc)
     old = entries()
     print(now.strftime("%H:%M"), len(rows), h[:12], flush=True)
-    if old and old[-1].get("content_sha256") == h:
-        print("unchanged", flush=True)
+    if any(e.get("content_sha256") == h for e in old):
+        print("duplicate of an already-stored snapshot; skipping", flush=True)
         return
     blob = pack(rows)
-    name = "snapshot_%s_raw.jsonl.gz" % now.strftime("%Y%m%dT%H%M%SZ")
+    name = "%s_raw.jsonl.gz" % now.strftime("%Y-%m-%d_%H-%M")
     token, chat = os.environ["TG_TOKEN"], os.environ["TG_CHAT"]
     thread, month = None, now.strftime("%Y-%m")
     if os.environ.get("TG_TOPICS") == "1":
@@ -135,8 +135,7 @@ def once():
     tg = tg_upload(token, chat, name, blob, caption, thread)
     if thread:
         tg["topic_month"] = month
-    rel = os.path.join("data", now.strftime("%Y"), now.strftime("%m"),
-                       now.strftime("%d"), name)
+    rel = os.path.join("data", month, name)
     dest = os.path.join(DATA, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "wb") as fh:
