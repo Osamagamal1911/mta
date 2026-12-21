@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Osamagamal1911/marketplace-telegram-archive-data
@@ -32,4 +34,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ steps.main.outcome }}" != "success" ]; then sleep 600; fi
-          gh workflow run run.yml --repo "${{ github.repository }}"
+          for i in 1 2 3; do
+            gh workflow run run.yml --repo "${{ github.repository }}" && exit 0
+            sleep 60
+          done
+          exit 1
