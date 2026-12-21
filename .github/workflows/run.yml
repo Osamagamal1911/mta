@@ -22,6 +22,15 @@ jobs:
           repository: Osamagamal1911/marketplace-telegram-archive-data
           token: ${{ secrets.DATA_TOKEN }}
           path: data-repo
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs?status=completed&per_page=100" \
+            --jq '.workflow_runs[].id' | while read -r id; do
+            if [ "$id" != "${{ github.run_id }}" ]; then
+              gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" || true
+            fi
+          done
       - id: main
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
