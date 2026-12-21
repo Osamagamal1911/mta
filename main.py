@@ -29,6 +29,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -153,30 +154,48 @@ def git(*args):
                           capture_output=True, text=True)
 
 
+def _redact(text):
+    # Git errors can echo the remote URL, which embeds DATA_TOKEN.
+    return re.sub(r"https://[^@\s]+@", "https://***@",
+                                text or "")
+
+
+def git_checked(*args):
+    result = git(*args)
+    if result.returncode != 0:
+        raise RuntimeError("git %s failed: %s"
+                           % (args[0], _redact(result.stderr).strip()))
+    return result
+
+
 def push_data():
     """Commit any changes and push. Also pushes commits left ahead by a
     previously failed push (clean tree is not proof of being pushed)."""
-    git("config", "user.name", "github-actions[bot]")
-    git("config", "user.email",
-        "41898282+github-actions[bot]@users.noreply.github.com")
-    if git("status", "--porcelain").stdout.strip():
-        git("add", "manifest.jsonl", "data")
+    git_checked("config", "user.name", "github-actions[bot]")
+    git_checked("config", "user.email",
+                "41898282+github-actions[bot]@users.noreply.github.com")
+    if git_checked("status", "--porcelain").stdout.strip():
+        git_checked("add", "manifest.jsonl", "data")
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-        if git("commit", "-m", stamp).returncode != 0:
-            raise RuntimeError("git commit failed")
+        git_checked("commit", "-m", stamp)
     ahead = git("rev-list", "--count", "@{u}..HEAD")
     if ahead.returncode == 0 and ahead.stdout.strip() == "0":
-        return
-    if git("push").returncode == 0:
+        return  # nothing unpushed
+    # ahead != 0, or no upstream configured: a push is required either way.
+    first = git("push")
+    if first.returncode == 0:
         return
     # Push rejected (remote moved): unshallow if needed, rebase, retry.
-    git("fetch", "--unshallow")
+    shallow = git("rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        git_checked("fetch", "--unshallow")
     rebase = git("pull", "--rebase")
     if rebase.returncode != 0:
-        git("rebase", "--abort")
-        raise RuntimeError("git rebase failed: %s" % rebase.stderr.strip())
-    if git("push").returncode != 0:
-        raise RuntimeError("git push failed after rebase")
+        git("rebase", "--abort")  # best effort; original error is raised
+        raise RuntimeError("git push failed (%s); rebase failed: %s"
+                           % (_redact(first.stderr).strip(),
+                              _redact(rebase.stderr).strip()))
+    git_checked("push")
 
 
 # -------------------------------------------------------------- telegram
@@ -270,17 +289,20 @@ def verify_remote(entry):
     """Prove the entry and its file exist on the remote, not just in
     this workspace. A local status "github" entry left by a failed
     push is NOT durability; only the remote manifest counts."""
-    if git("fetch", "origin", "main").returncode != 0:
-        raise RuntimeError("cannot fetch remote to verify durability")
-    shown = git("show", "FETCH_HEAD:manifest.jsonl")
-    if shown.returncode != 0:
-        raise RuntimeError("remote manifest unreadable")
+    git_checked("fetch", "origin", "main")
+    shown = git_checked("show", "FETCH_HEAD:manifest.jsonl")
     remote = [json.loads(l) for l in shown.stdout.splitlines() if l.strip()]
     if not any(e.get("content_sha256") == entry["content_sha256"]
                for e in remote):
         raise RuntimeError("entry not on remote; refusing Telegram upload")
-    if git("cat-file", "-e", "FETCH_HEAD:" + entry["path"]).returncode != 0:
+    blob = subprocess.run(
+        ["git", "-C", DATA, "show", "FETCH_HEAD:" + entry["path"]],
+        capture_output=True)
+    if blob.returncode != 0:
         raise RuntimeError("snapshot file not on remote; refusing upload")
+    if hashlib.sha256(blob.stdout).hexdigest() != entry["file_sha256"]:
+        raise RuntimeError("remote file content hash mismatch; "
+                           "refusing Telegram upload")
 
 
 def resume_pending(all_entries):
@@ -357,7 +379,7 @@ def main():
         return 0
     deadline = datetime.now(timezone.utc) + timedelta(
         minutes=int(os.environ.get("RUN_MINUTES", "330")))
-    slots = failed = 0
+    slots = failed = consecutive_failed = 0
     while True:
         slots += 1
         ok = False
@@ -373,16 +395,26 @@ def main():
                     time.sleep(180)
                 else:
                     break
-        if not ok:
+        if ok:
+            consecutive_failed = 0
+        else:
             failed += 1
+            consecutive_failed += 1
+            print("::error::collection slot failed "
+                  "(%d consecutive)" % consecutive_failed, flush=True)
         slot = next_slot(datetime.now(timezone.utc))
         if slot >= deadline:
             break
         time.sleep(max(0, (slot - datetime.now(timezone.utc)).total_seconds()))
     print("slots=%d failed=%d" % (slots, failed), flush=True)
-    # Fail loudly if nothing at all worked, so a broken secret or a
-    # blocked source shows as a red workflow instead of silent green.
-    return 1 if failed == slots else 0
+    # Fail loudly when nothing worked or failures are repeating, so a
+    # broken secret or blocked source shows as a red workflow (and the
+    # chain step applies its failure delay) instead of silent green.
+    if failed == slots or consecutive_failed >= 3:
+        print("::error::%d/%d collection slots failed" % (failed, slots),
+              flush=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
