@@ -12,8 +12,11 @@ Order of operations per snapshot (this ordering is the reliability core):
 A snapshot counts as archived only at status "complete". Retries resume
 from the manifest state instead of starting over:
   - complete        -> skip (dedup against all stored snapshots)
-  - github (pending)-> upload the already-stored file to Telegram,
-                       then finalize; never re-fetch or re-store
+  - github (pending)-> re-confirm remote durability (push + verify
+                       the entry and file exist on the remote), then
+                       upload the stored file to Telegram and finalize;
+                       never re-fetch, re-store, or upload on the word
+                       of local state alone
   - absent          -> full cycle above
 The only unavoidable duplicate window is a crash after Telegram
 accepted an upload but before step 4's push lands; the retry then
@@ -263,13 +266,36 @@ def finalize_telegram(entry, all_entries, blob):
     print("complete", entry["filename"], flush=True)
 
 
+def verify_remote(entry):
+    """Prove the entry and its file exist on the remote, not just in
+    this workspace. A local status "github" entry left by a failed
+    push is NOT durability; only the remote manifest counts."""
+    if git("fetch", "origin", "main").returncode != 0:
+        raise RuntimeError("cannot fetch remote to verify durability")
+    shown = git("show", "FETCH_HEAD:manifest.jsonl")
+    if shown.returncode != 0:
+        raise RuntimeError("remote manifest unreadable")
+    remote = [json.loads(l) for l in shown.stdout.splitlines() if l.strip()]
+    if not any(e.get("content_sha256") == entry["content_sha256"]
+               for e in remote):
+        raise RuntimeError("entry not on remote; refusing Telegram upload")
+    if git("cat-file", "-e", "FETCH_HEAD:" + entry["path"]).returncode != 0:
+        raise RuntimeError("snapshot file not on remote; refusing upload")
+
+
 def resume_pending(all_entries):
     """Finish any snapshot stored in GitHub but not yet on Telegram.
-    Runs before fetching new data so pending work is never starved."""
+    Runs before fetching new data so pending work is never starved.
+    Durability is re-confirmed first: push anything unpushed (a retry
+    in the same execution still holds local-only state), then verify
+    each pending entry against the remote before any Telegram upload."""
+    pending = [e for e in all_entries if not is_complete(e)]
+    if not pending:
+        return 0
+    push_data()  # raises if still not durable; Telegram untouched
     done = 0
-    for entry in all_entries:
-        if is_complete(entry):
-            continue
+    for entry in pending:
+        verify_remote(entry)
         dest = os.path.join(DATA, entry["path"])
         with open(dest, "rb") as fh:
             blob = fh.read()
@@ -282,6 +308,9 @@ def resume_pending(all_entries):
 
 
 def once():
+    # Flush any state a previous failed attempt left unpushed (e.g. a
+    # "complete" mark) before trusting local manifest state at all.
+    push_data()
     all_entries = entries()
     resume_pending(all_entries)
 

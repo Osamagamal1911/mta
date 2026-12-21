@@ -44,7 +44,7 @@ class CollectorTest(unittest.TestCase):
                                   order.append("tg") or self.fake_upload(*a, **k)):
             main.once()
         # GitHub first, Telegram second, finalize push last.
-        self.assertEqual(order, ["push", "tg", "push"])
+        self.assertEqual(order, ["push", "push", "tg", "push"])
         entry = main.entries()[0]
         self.assertEqual(entry["status"], "complete")
         self.assertEqual(entry["telegram"]["file_id"], "fid")
@@ -64,6 +64,7 @@ class CollectorTest(unittest.TestCase):
         # the pending entry, not skip it as a duplicate.
         with mock.patch.object(main, "fetch", return_value=rows()), \
                 mock.patch.object(main, "push_data"), \
+                mock.patch.object(main, "verify_remote"), \
                 mock.patch.object(main, "tg_upload",
                                   side_effect=self.fake_upload) as up:
             main.once()
@@ -79,6 +80,44 @@ class CollectorTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 main.once()
         up.assert_not_called()
+
+    def test_push_failure_retry_never_uploads_before_durability(self):
+        # 1. First attempt: flush ok, store push fails.
+        pushes = [None, RuntimeError("push down")]
+        def flaky_push():
+            outcome = pushes.pop(0)
+            if outcome:
+                raise outcome
+        with mock.patch.object(main, "fetch", return_value=rows()), \
+                mock.patch.object(main, "push_data", side_effect=flaky_push), \
+                mock.patch.object(main, "tg_upload") as up:
+            with self.assertRaises(RuntimeError):
+                main.once()
+        up.assert_not_called()
+        # Local state now holds a pending entry that is NOT on the remote.
+        self.assertEqual(main.entries()[0]["status"], "github")
+        # 2. Same process retries while push still fails: the local
+        # pending entry must not be treated as remotely archived.
+        with mock.patch.object(main, "fetch", return_value=rows()), \
+                mock.patch.object(main, "push_data",
+                                  side_effect=RuntimeError("still down")), \
+                mock.patch.object(main, "verify_remote"), \
+                mock.patch.object(main, "tg_upload") as up:
+            with self.assertRaises(RuntimeError):
+                main.once()
+        up.assert_not_called()  # Telegram gets nothing before durability
+        self.assertEqual(main.entries()[0]["status"], "github")
+        # 3. Push recovers and remote verification passes: now, and only
+        # now, the pending snapshot is uploaded and completed.
+        with mock.patch.object(main, "fetch", return_value=rows()), \
+                mock.patch.object(main, "push_data"), \
+                mock.patch.object(main, "verify_remote") as verify, \
+                mock.patch.object(main, "tg_upload",
+                                  side_effect=self.fake_upload) as up:
+            main.once()
+        verify.assert_called()
+        self.assertEqual(up.call_count, 1)
+        self.assertEqual(main.entries()[0]["status"], "complete")
 
     def test_duplicate_of_any_stored_snapshot_is_skipped(self):
         with mock.patch.object(main, "fetch", return_value=rows()), \
