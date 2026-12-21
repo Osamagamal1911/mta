@@ -1,4 +1,36 @@
-import gzip, hashlib, io, json, os, subprocess, sys, time, urllib.request, uuid
+"""Snapshot collector with crash-safe two-destination archiving.
+
+Order of operations per snapshot (this ordering is the reliability core):
+  1. Fetch + validate. Nothing is stored for an invalid snapshot.
+  2. Write the raw gzip file and a manifest entry with status "github"
+     into the data-repo checkout, commit, and PUSH. Only a confirmed
+     push makes the snapshot durable.
+  3. Upload the same file to Telegram.
+  4. Update the manifest entry to status "complete" with the Telegram
+     ids, commit, and push again.
+
+A snapshot counts as archived only at status "complete". Retries resume
+from the manifest state instead of starting over:
+  - complete        -> skip (dedup against all stored snapshots)
+  - github (pending)-> upload the already-stored file to Telegram,
+                       then finalize; never re-fetch or re-store
+  - absent          -> full cycle above
+The only unavoidable duplicate window is a crash after Telegram
+accepted an upload but before step 4's push lands; the retry then
+uploads the same file once more. Data loss is not possible in that
+window, only a duplicate Telegram message.
+"""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 
 URL = ("https://www.binance.com/bapi/capital/v1/public/future/common/"
@@ -6,7 +38,10 @@ URL = ("https://www.binance.com/bapi/capital/v1/public/future/common/"
 BODY = {"strategyType": 2, "sort": "roi", "page": 1, "rows": 20000}
 DATA = os.environ.get("DATA_DIR", "data-repo")
 MANIFEST = os.path.join(DATA, "manifest.jsonl")
+MIN_BOTS = int(os.environ.get("MIN_BOTS", "1000"))
 
+
+# ---------------------------------------------------------------- fetch
 
 def fetch():
     req = urllib.request.Request(
@@ -15,12 +50,28 @@ def fetch():
         method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
         p = json.loads(r.read().decode())
-    if p.get("code") != "000000" or p.get("success") is not True:
-        raise RuntimeError("bad response")
+    if not isinstance(p, dict) or p.get("code") != "000000" \
+            or p.get("success") is not True:
+        raise RuntimeError("bad response envelope")
     data, total = p.get("data"), p.get("total")
-    ids = [str(b.get("strategyId")) for b in data] if isinstance(data, list) else []
-    if not isinstance(total, int) or len(data) != total or len(set(ids)) != total or total == 0:
-        raise RuntimeError("incomplete response")
+    if isinstance(total, bool) or not isinstance(total, int):
+        raise RuntimeError("total is not an int")
+    if not isinstance(data, list) or len(data) != total:
+        raise RuntimeError("incomplete response: total=%r rows=%s"
+                           % (total, len(data) if isinstance(data, list) else None))
+    if total > BODY["rows"]:
+        raise RuntimeError("total exceeds rows cap; refusing partial archive")
+    if total < MIN_BOTS:
+        raise RuntimeError("only %d bots (< floor %d); refusing to archive "
+                           "a likely-truncated snapshot" % (total, MIN_BOTS))
+    ids = []
+    for b in data:
+        if not isinstance(b, dict) or not b.get("strategyId") \
+                or not b.get("symbol"):
+            raise RuntimeError("bot entry missing strategyId/symbol")
+        ids.append(str(b["strategyId"]))
+    if len(set(ids)) != total:
+        raise RuntimeError("duplicate strategyIds in response")
     return data
 
 
@@ -39,12 +90,93 @@ def pack(rows):
     return buf.getvalue()
 
 
+# ------------------------------------------------------------- manifest
+
 def entries():
+    """Load manifest entries. A malformed trailing line (crash during a
+    legacy append) is reported and ignored instead of poisoning every
+    future run; malformed lines elsewhere are fatal."""
     if not os.path.exists(MANIFEST):
         return []
     with open(MANIFEST) as fh:
-        return [json.loads(l) for l in fh if l.strip()]
+        lines = [l for l in fh if l.strip()]
+    out = []
+    for i, line in enumerate(lines):
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                print("ignoring malformed trailing manifest line", flush=True)
+            else:
+                raise RuntimeError("manifest line %d is corrupt" % (i + 1))
+    return out
 
+
+def write_manifest(all_entries):
+    """Atomic manifest rewrite: temp file + fsync + rename."""
+    tmp = MANIFEST + ".tmp"
+    with open(tmp, "w") as fh:
+        for e in all_entries:
+            fh.write(json.dumps(e, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, MANIFEST)
+
+
+def write_file_atomic(dest, blob):
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(blob)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dest)
+
+
+def is_complete(entry):
+    # Entries written before the status field existed were only ever
+    # appended after both destinations succeeded in the old ordering's
+    # happy path; treat a missing status with telegram ids as complete.
+    if entry.get("status") == "complete":
+        return True
+    return entry.get("status") is None and bool(
+        (entry.get("telegram") or {}).get("file_id"))
+
+
+# ------------------------------------------------------------------ git
+
+def git(*args):
+    return subprocess.run(["git", "-C", DATA] + list(args),
+                          capture_output=True, text=True)
+
+
+def push_data():
+    """Commit any changes and push. Also pushes commits left ahead by a
+    previously failed push (clean tree is not proof of being pushed)."""
+    git("config", "user.name", "github-actions[bot]")
+    git("config", "user.email",
+        "41898282+github-actions[bot]@users.noreply.github.com")
+    if git("status", "--porcelain").stdout.strip():
+        git("add", "manifest.jsonl", "data")
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        if git("commit", "-m", stamp).returncode != 0:
+            raise RuntimeError("git commit failed")
+    ahead = git("rev-list", "--count", "@{u}..HEAD")
+    if ahead.returncode == 0 and ahead.stdout.strip() == "0":
+        return
+    if git("push").returncode == 0:
+        return
+    # Push rejected (remote moved): unshallow if needed, rebase, retry.
+    git("fetch", "--unshallow")
+    rebase = git("pull", "--rebase")
+    if rebase.returncode != 0:
+        git("rebase", "--abort")
+        raise RuntimeError("git rebase failed: %s" % rebase.stderr.strip())
+    if git("push").returncode != 0:
+        raise RuntimeError("git push failed after rebase")
+
+
+# -------------------------------------------------------------- telegram
 
 def tg_api(token, method, params):
     req = urllib.request.Request(
@@ -54,7 +186,7 @@ def tg_api(token, method, params):
     with urllib.request.urlopen(req, timeout=60) as r:
         out = json.loads(r.read().decode())
     if not out.get("ok"):
-        raise RuntimeError(method)
+        raise RuntimeError("telegram %s failed" % method)
     return out["result"]
 
 
@@ -77,8 +209,11 @@ def tg_upload(token, chat, name, blob, caption, thread=None):
     with urllib.request.urlopen(req, timeout=120) as r:
         out = json.loads(r.read().decode())
     if not out.get("ok"):
-        raise RuntimeError("upload")
+        raise RuntimeError("telegram upload failed")
     msg, doc = out["result"], out["result"].get("document") or {}
+    if not doc.get("file_id") or doc.get("file_size") != len(blob):
+        raise RuntimeError("telegram upload not verifiable "
+                           "(file_id/file_size mismatch)")
     return {"message_id": msg.get("message_id"),
             "message_thread_id": msg.get("message_thread_id"),
             "file_id": doc.get("file_id"),
@@ -86,70 +221,97 @@ def tg_upload(token, chat, name, blob, caption, thread=None):
             "file_size": doc.get("file_size")}
 
 
-def git(*args):
-    return subprocess.run(["git", "-C", DATA] + list(args),
-                          capture_output=True, text=True)
+def ensure_topic(token, chat, all_entries, month):
+    for e in reversed(all_entries):
+        tg = e.get("telegram") or {}
+        if tg.get("topic_month") == month and tg.get("message_thread_id"):
+            return tg["message_thread_id"], False
+    topic = tg_api(token, "createForumTopic", {"chat_id": chat, "name": month})
+    return topic["message_thread_id"], True
 
 
-def push_data():
-    if git("status", "--porcelain").stdout.strip() == "":
-        return
-    git("config", "user.name", "github-actions[bot]")
-    git("config", "user.email",
-        "41898282+github-actions[bot]@users.noreply.github.com")
-    git("add", "-A")
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-    if git("commit", "-m", stamp).returncode != 0:
-        raise RuntimeError("commit")
-    if git("push").returncode != 0:
-        git("pull", "--rebase")
-        if git("push").returncode != 0:
-            raise RuntimeError("push")
+# ----------------------------------------------------------------- core
+
+def finalize_telegram(entry, all_entries, blob):
+    """Upload to Telegram and mark the entry complete (with push).
+    The entry must already be durable in the data repo (status github)."""
+    token, chat = os.environ["TG_TOKEN"], os.environ["TG_CHAT"]
+    month = entry["snapshot_utc"][:7]
+    thread = (entry.get("telegram") or {}).get("message_thread_id")
+    if os.environ.get("TG_TOPICS") == "1" and not thread:
+        thread, created = ensure_topic(token, chat, all_entries, month)
+        if created:
+            # Persist the topic id before uploading so a retry reuses
+            # this topic instead of creating a duplicate month topic.
+            entry["telegram"] = {"message_thread_id": thread,
+                                 "topic_month": month}
+            write_manifest(all_entries)
+            push_data()
+    when = entry["snapshot_utc"].replace("T", " ")[:16]
+    caption = "%s UTC\n%d\n%s\n#d%s" % (
+        when, entry["bots"], entry["content_sha256"][:16],
+        entry["snapshot_utc"][:10].replace("-", "_"))
+    tg = tg_upload(token, chat, entry["filename"], blob, caption, thread)
+    if thread:
+        tg["topic_month"] = month
+    entry["telegram"] = tg
+    entry["status"] = "complete"
+    entry["telegram_utc"] = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    write_manifest(all_entries)
+    push_data()
+    print("complete", entry["filename"], flush=True)
+
+
+def resume_pending(all_entries):
+    """Finish any snapshot stored in GitHub but not yet on Telegram.
+    Runs before fetching new data so pending work is never starved."""
+    done = 0
+    for entry in all_entries:
+        if is_complete(entry):
+            continue
+        dest = os.path.join(DATA, entry["path"])
+        with open(dest, "rb") as fh:
+            blob = fh.read()
+        if hashlib.sha256(blob).hexdigest() != entry["file_sha256"]:
+            raise RuntimeError("stored file corrupt: %s" % entry["path"])
+        print("resuming pending snapshot", entry["filename"], flush=True)
+        finalize_telegram(entry, all_entries, blob)
+        done += 1
+    return done
 
 
 def once():
+    all_entries = entries()
+    resume_pending(all_entries)
+
     rows = fetch()
     h = digest(rows)
     now = datetime.now(timezone.utc)
-    old = entries()
     print(now.strftime("%H:%M"), len(rows), h[:12], flush=True)
-    if any(e.get("content_sha256") == h for e in old):
+    if any(e.get("content_sha256") == h for e in all_entries):
         print("duplicate of an already-stored snapshot; skipping", flush=True)
         return
+
     blob = pack(rows)
     name = "%s_raw.jsonl.gz" % now.strftime("%Y-%m-%d_%H-%M")
-    token, chat = os.environ["TG_TOKEN"], os.environ["TG_CHAT"]
-    thread, month = None, now.strftime("%Y-%m")
-    if os.environ.get("TG_TOPICS") == "1":
-        for e in reversed(old):
-            tg = e.get("telegram") or {}
-            if tg.get("topic_month") == month and tg.get("message_thread_id"):
-                thread = tg["message_thread_id"]
-                break
-        if not thread:
-            thread = tg_api(token, "createForumTopic",
-                            {"chat_id": chat, "name": month})["message_thread_id"]
-    caption = "%s UTC\n%d\n%s\n#d%s" % (
-        now.strftime("%Y-%m-%d %H:%M"), len(rows), h[:16],
-        now.strftime("%Y_%m_%d"))
-    tg = tg_upload(token, chat, name, blob, caption, thread)
-    if thread:
-        tg["topic_month"] = month
-    rel = os.path.join("data", month, name)
-    dest = os.path.join(DATA, rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "wb") as fh:
-        fh.write(blob)
+    rel = os.path.join("data", now.strftime("%Y-%m"), name)
+    if os.path.exists(os.path.join(DATA, rel)):
+        # Same-minute collision with different content: disambiguate.
+        name = "%s_raw.jsonl.gz" % now.strftime("%Y-%m-%d_%H-%M-%S")
+        rel = os.path.join("data", now.strftime("%Y-%m"), name)
+    write_file_atomic(os.path.join(DATA, rel), blob)
     entry = {"snapshot_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
              "bots": len(rows), "format": "raw-jsonl-gz-v2",
              "content_sha256": h,
              "file_sha256": hashlib.sha256(blob).hexdigest(),
              "file_bytes": len(blob), "filename": name, "path": rel,
-             "telegram": tg}
-    with open(MANIFEST, "a") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
-    push_data()
-    print("stored", name, len(blob), flush=True)
+             "status": "github", "telegram": None}
+    all_entries.append(entry)
+    write_manifest(all_entries)
+    push_data()  # durable in GitHub before Telegram is touched
+    print("stored in github", rel, len(blob), flush=True)
+    finalize_telegram(entry, all_entries, blob)
 
 
 def next_slot(after):
@@ -163,23 +325,36 @@ def next_slot(after):
 def main():
     if "--once" in sys.argv:
         once()
-        return
+        return 0
     deadline = datetime.now(timezone.utc) + timedelta(
         minutes=int(os.environ.get("RUN_MINUTES", "330")))
+    slots = failed = 0
     while True:
+        slots += 1
+        ok = False
         for attempt in range(3):
             try:
                 once()
+                ok = True
                 break
             except Exception as exc:
                 print("fail", attempt + 1, exc, flush=True)
-                if attempt < 2:
+                if attempt < 2 and datetime.now(timezone.utc) \
+                        + timedelta(seconds=240) < deadline:
                     time.sleep(180)
+                else:
+                    break
+        if not ok:
+            failed += 1
         slot = next_slot(datetime.now(timezone.utc))
         if slot >= deadline:
-            return
+            break
         time.sleep(max(0, (slot - datetime.now(timezone.utc)).total_seconds()))
+    print("slots=%d failed=%d" % (slots, failed), flush=True)
+    # Fail loudly if nothing at all worked, so a broken secret or a
+    # blocked source shows as a red workflow instead of silent green.
+    return 1 if failed == slots else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
