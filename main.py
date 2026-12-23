@@ -39,7 +39,9 @@ from datetime import datetime, timedelta, timezone
 
 URL = ("https://www.binance.com/bapi/capital/v1/public/future/common/"
        "strategy/landing-page/queryTopStrategy")
-BODY = {"strategyType": 2, "sort": "roi", "page": 1, "rows": 20000}
+BODY = {"strategyType": 2, "sort": "roi", "page": 1, "rows": 2000}
+PAGE_ROWS = 2000   # Binance rejects large rows since 2026-12-23 (5000+ -> HTTP 500)
+MAX_TOTAL = 20000  # sanity cap on the full marketplace size
 DATA = os.environ.get("DATA_DIR", "data-repo")
 MANIFEST = os.path.join(DATA, "manifest.jsonl")
 MIN_BOTS = int(os.environ.get("MIN_BOTS", "1000"))
@@ -47,24 +49,51 @@ MIN_BOTS = int(os.environ.get("MIN_BOTS", "1000"))
 
 # ---------------------------------------------------------------- fetch
 
-def fetch():
+def _fetch_page(page):
+    body = dict(BODY, page=page, rows=PAGE_ROWS)
     req = urllib.request.Request(
-        URL, data=json.dumps(BODY).encode(),
+        URL, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "x/1"},
         method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
         p = json.loads(r.read().decode())
     if not isinstance(p, dict) or p.get("code") != "000000" \
             or p.get("success") is not True:
-        raise RuntimeError("bad response envelope")
-    data, total = p.get("data"), p.get("total")
-    if isinstance(total, bool) or not isinstance(total, int):
-        raise RuntimeError("total is not an int")
-    if not isinstance(data, list) or len(data) != total:
+        raise RuntimeError("bad response envelope (page %d)" % page)
+    return p
+
+
+def fetch():
+    # Paginated union, fail-closed: same total on every page,
+    # len(union) == total == unique strategyIds (checked below).
+    # One full retry covers the list shifting mid-fetch.
+    last_error = None
+    for _attempt in range(2):
+        try:
+            first = _fetch_page(1)
+            total = first.get("total")
+            if isinstance(total, bool) or not isinstance(total, int):
+                raise RuntimeError("total is not an int")
+            if total > MAX_TOTAL:
+                raise RuntimeError(
+                    "total exceeds cap; refusing partial archive")
+            data = list(first.get("data") or [])
+            pages = (total + PAGE_ROWS - 1) // PAGE_ROWS if total else 1
+            for page in range(2, pages + 1):
+                p = _fetch_page(page)
+                if p.get("total") != total:
+                    raise RuntimeError(
+                        "page %d total %r != %r (list shifted mid-fetch)"
+                        % (page, p.get("total"), total))
+                data.extend(p.get("data") or [])
+            break
+        except Exception as exc:
+            last_error = exc
+    else:
+        raise last_error
+    if len(data) != total:
         raise RuntimeError("incomplete response: total=%r rows=%s"
-                           % (total, len(data) if isinstance(data, list) else None))
-    if total > BODY["rows"]:
-        raise RuntimeError("total exceeds rows cap; refusing partial archive")
+                           % (total, len(data)))
     if total < MIN_BOTS:
         raise RuntimeError("only %d bots (< floor %d); refusing to archive "
                            "a likely-truncated snapshot" % (total, MIN_BOTS))
