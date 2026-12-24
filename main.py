@@ -39,8 +39,8 @@ from datetime import datetime, timedelta, timezone
 
 URL = ("https://www.binance.com/bapi/capital/v1/public/future/common/"
        "strategy/landing-page/queryTopStrategy")
-BODY = {"strategyType": 2, "sort": "roi", "page": 1, "rows": 2000}
-PAGE_ROWS = 2000   # Binance rejects large rows since 2026-12-23 (5000+ -> HTTP 500)
+BODY = {"strategyType": 2, "sort": "roi", "page": 1, "rows": 1000}
+PAGE_ROWS = 1000   # Binance caps rows (5000+ HTTP 500 since 2026-12-23; 1000/page since 2026-12-24)
 MAX_TOTAL = 20000  # sanity cap on the full marketplace size
 DATA = os.environ.get("DATA_DIR", "data-repo")
 MANIFEST = os.path.join(DATA, "manifest.jsonl")
@@ -78,7 +78,11 @@ def fetch():
                 raise RuntimeError(
                     "total exceeds cap; refusing partial archive")
             data = list(first.get("data") or [])
-            pages = (total + PAGE_ROWS - 1) // PAGE_ROWS if total else 1
+            # Binance may silently cap page size below requested rows
+            # (2026-12-24: rows=2000 returned 1000/page); derive the
+            # effective page size from page 1.
+            eff = len(data) if 0 < len(data) < PAGE_ROWS else PAGE_ROWS
+            pages = (total + eff - 1) // eff if total else 1
             for page in range(2, pages + 1):
                 p = _fetch_page(page)
                 if p.get("total") != total:
